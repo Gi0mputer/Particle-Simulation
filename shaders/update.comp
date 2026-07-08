@@ -22,7 +22,6 @@ layout(std430, binding = 1) writeonly buffer OutParticles {
 } outParticles;
 
 // Trail Map (Read/Write)
-// Trail Map (Read/Write)
 #ifdef FORMAT_R8
 layout(r8, binding = 2) uniform image2D outImage;
 #elif defined(FORMAT_RG8)
@@ -42,6 +41,7 @@ layout(std430, binding = 4) readonly buffer ParticleNextBuffer {
 // Uniforms
 uniform int   uParticleCount;
 uniform float uDt;
+uniform uint  uFrame; // cambia ogni step: rende il rumore variabile nel tempo
 uniform vec2  uSimSize;
 uniform int   uBoundaryMode; // 0=Torus,1=Bounce,2=Klein bottle full twist
 
@@ -242,7 +242,6 @@ float computeMouseFalloff(float dist) {
     }
 }
 
-// Sense function
 // Sense function customized with distance
 float sense(Particle p, float sensorAngleOffset, float sDist) {
     float sa = p.angle + sensorAngleOffset;
@@ -276,7 +275,9 @@ void main()
     float angleChange = 0.0;
     
     if (uPhysarumEnabled == 1) {
-        uint seed = uint(idx) * 1664525u + uint(uDt * 10000.0);
+        // Il seed DEVE variare nel tempo: con il solo idx (e uDt costante a
+        // timestep fisso) ogni particella avrebbe un bias casuale fisso a vita
+        uint seed = uint(idx) * 1664525u + uFrame * 2891336453u;
         float randomSteer = scaleToRange01(hash(seed));
 
         // SPECIES VARIATION
@@ -368,7 +369,10 @@ void main()
         // Radial shells, iterated with a small random offset to remove directional bias
         for (int r = 0; r <= span && totalNeighborsChecked < MAX_GLOBAL_CHECKS; ++r) {
             int ringSize = 2 * r + 1;
-            uint ringSeed = hash(uint(idx) + uint(r) * 1664525u);
+            // uFrame nel seed: l'offset di visita cambia ogni step, così il
+            // campionamento limitato dei vicini diventa dither temporale
+            // invece di un bias sistematico fisso
+            uint ringSeed = hash(uint(idx) + uint(r) * 1664525u + uFrame * 747796405u);
             int xOffset = (ringSize > 0) ? int(ringSeed % uint(ringSize)) : 0;
             int yOffset = (ringSize > 0) ? int((ringSeed / uint(max(ringSize, 1))) % uint(ringSize)) : 0;
 
@@ -620,7 +624,6 @@ void main()
              // If dark, fallback to base palette
              rgb = basePalette;
         } else {
-             hsv2rgb(vec3(0.0)); // Fake call to ensure function is kept if optimized? No.
              // Shift Hue of seen color
              vec3 hsv = rgb2hsv(seenCol);
              hsv.x = fract(hsv.x + uColorOffset); // apply offset

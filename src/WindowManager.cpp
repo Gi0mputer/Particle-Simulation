@@ -19,6 +19,8 @@ WindowManager::WindowManager(const char* title) : isFullscreen(false) {
     windowedHeight = mode->height / 2;
     windowedX = mode->width / 4;  // Posizione centrale
     windowedY = mode->height / 4;
+    currentWidth = windowedWidth;
+    currentHeight = windowedHeight;
 
     window = glfwCreateWindow(windowedWidth, windowedHeight, title, nullptr, nullptr);
     if (!window) {
@@ -49,22 +51,10 @@ bool WindowManager::shouldClose() const {
     return glfwWindowShouldClose(window);
 }
 
-void WindowManager::handleInput() {
-    static bool f12Pressed = false; 
-
-    if (glfwGetKey(window, GLFW_KEY_F12) == GLFW_PRESS) {
-        if (!f12Pressed) {
-            toggleFullscreen();
-            f12Pressed = true;
-        }
-    } else {
-        f12Pressed = false;
-    }
-}
-
 void WindowManager::swapBuffers() {
+    // Niente glfwPollEvents qui: gli eventi vengono già pollati una volta
+    // per frame nel main loop (prima era chiamato due volte a frame)
     glfwSwapBuffers(window);
-    glfwPollEvents();
 }
 
 void WindowManager::framebufferSizeCallback(GLFWwindow* window, int width, int height) {
@@ -72,18 +62,19 @@ void WindowManager::framebufferSizeCallback(GLFWwindow* window, int width, int h
     glViewport(0, 0, width, height);
 
     WindowManager* wm = static_cast<WindowManager*>(glfwGetWindowUserPointer(window));
-    wm->windowedWidth = width;
-    wm->windowedHeight = height;
+    wm->currentWidth = width;
+    wm->currentHeight = height;
 }
 
 void WindowManager::toggleFullscreen() {
     const GLFWvidmode* mode = glfwGetVideoMode(monitor);
 
     if (isFullscreen) {
-        // Torna a finestra
+        // Torna a finestra con posizione/dimensioni salvate
         glfwSetWindowMonitor(window, nullptr, windowedX, windowedY, windowedWidth, windowedHeight, 0);
     } else {
-        // Salva dimensioni attuali della finestra
+        // Salva dimensioni attuali della finestra (solo qui: il callback
+        // aggiorna current*, non queste)
         glfwGetWindowPos(window, &windowedX, &windowedY);
         glfwGetWindowSize(window, &windowedWidth, &windowedHeight);
 
@@ -101,8 +92,8 @@ void WindowManager::setFullscreen(bool enable) {
 }
 
 int WindowManager::getWidth() const {
-    return windowedWidth;
+    return currentWidth;
 }
 int WindowManager::getHeight() const {
-    return windowedHeight;
+    return currentHeight;
 }

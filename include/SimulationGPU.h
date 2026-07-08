@@ -3,6 +3,8 @@
 #include <glad/glad.h>
 #include <algorithm>
 
+#include "ComputeProgram.h"
+
 // Struttura GpuParticle
 struct GpuParticle {
     float position[2];
@@ -78,7 +80,7 @@ public:
     float getRandomWeight() const { return m_randomWeight; }
     void setRandomWeight(float val) { m_randomWeight = val; }
 
-    // Boundary topology: 0=Toroidal, 1=Bounce, 2=Klein X-flip, 3=Klein Y-flip
+    // Boundary topology: 0=Toroidal, 1=Bounce, 2=Klein bottle (full twist)
     int  getBoundaryMode() const { return m_boundaryMode; }
     void setBoundaryMode(int mode) { m_boundaryMode = (mode < 0) ? 0 : (mode > 2 ? 2 : mode); }
     
@@ -152,6 +154,7 @@ private:
     int   m_activeParticles;
     int   m_targetParticles;
     bool  m_rampingUp;
+    unsigned int m_frameCount; // seed temporale per il rumore nello shader
 
     int   m_width;
     int   m_height;
@@ -169,8 +172,8 @@ private:
     GLuint m_textureIDOut;
 
     // Shader compute
-    GLuint m_updateProgramID;
-    GLuint m_blurProgramID;
+    ComputeProgram m_updateProgram;
+    ComputeProgram m_blurProgram;
 
     // Parametri di simulazione
     float m_sensorDistance;
@@ -233,10 +236,14 @@ private:
     GLuint m_particleNextBuffer;  // Stores index of next particle in list
     
     // Shader for rebuilding grid
-    GLuint m_gridResetProgramID;  // Clears the grid
-    GLuint m_gridBuildProgramID;  // Atomic-adds particles
+    ComputeProgram m_gridResetProgram;  // Clears the grid
+    ComputeProgram m_gridBuildProgram;  // Atomic-adds particles
     
-    // Profiling
-    GLuint m_timeQueries[4]; // Start, Grid, Update, Blur
-    void printPerformanceStats();
+    // Profiling — due set di query in alternanza: si scrive sul set del
+    // frame corrente e si legge quello del frame precedente (leggere nello
+    // stesso frame non funziona: la GPU non ha ancora eseguito i comandi)
+    GLuint m_timeQueries[2][4]; // [set][Start, Grid, Update, Blur]
+    int    m_querySet;
+    bool   m_querySetValid[2];
+    void printPerformanceStats(int setIndex);
 };

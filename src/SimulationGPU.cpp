@@ -9,51 +9,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include <GLFW/glfw3.h> // se ti serve per glfwGetTime
-
-static std::string readFile(const std::string& filePath)
-{
-    std::ifstream file(filePath);
-    if (!file.is_open()) {
-        throw std::runtime_error("Cannot open file: " + filePath);
-    }
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return buffer.str();
-}
-
-static GLuint compileShader(const std::string &source, GLenum shaderType, const std::string& defines = "")
-{
-    std::string finalSource = source;
-    if (!defines.empty()) {
-        size_t versionPos = finalSource.find("#version");
-        if (versionPos != std::string::npos) {
-            size_t eol = finalSource.find('\n', versionPos);
-            if (eol != std::string::npos) {
-                finalSource.insert(eol + 1, defines + "\n");
-            }
-        } else {
-            finalSource = defines + "\n" + finalSource;
-        }
-    }
-
-    GLuint shader = glCreateShader(shaderType);
-    const char* src = finalSource.c_str();
-    glShaderSource(shader, 1, &src, nullptr);
-    glCompileShader(shader);
-
-    // Controlla errori di compilazione
-    GLint success;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(shader, 512, nullptr, infoLog);
-        std::string shaderTypeStr = (shaderType == GL_COMPUTE_SHADER ? "COMPUTE" : "UNKNOWN");
-        throw std::runtime_error("Shader compile error (" + shaderTypeStr + "):\n" + infoLog);
-    }
-    return shader;
-}
-
 // --------------------------------------------------
 
 SimulationGPU::SimulationGPU(int particleCount, int width, int height)
@@ -63,12 +18,11 @@ SimulationGPU::SimulationGPU(int particleCount, int width, int height)
     , m_height(height)
     , m_targetParticles(particleCount)
     , m_rampingUp(true)
+    , m_frameCount(0)
     , m_initialized(false)
     , m_currentBuffer(0)
     , m_textureIDIn(0)
     , m_textureIDOut(0)
-    , m_updateProgramID(0)
-    , m_blurProgramID(0)
     , m_sensorDistance(20.0f)
     , m_sensorAngle(0.785f)
     , m_turnAngle(0.785f)
@@ -114,8 +68,6 @@ SimulationGPU::SimulationGPU(int particleCount, int width, int height)
     , m_cellSize(40.0f)
     , m_gridHeadBuffer(0)
     , m_particleNextBuffer(0)
-    , m_gridResetProgramID(0)
-    , m_gridBuildProgramID(0)
     , m_textureFormat(TextureFormat::RGBA8)
 {
     m_color1[0] = 0.0f; m_color1[1] = 1.0f; m_color1[2] = 1.0f; // Cyan
@@ -126,19 +78,14 @@ SimulationGPU::SimulationGPU(int particleCount, int width, int height)
 
 SimulationGPU::~SimulationGPU()
 {
-    // Rilascia risorse
-    if (m_updateProgramID) glDeleteProgram(m_updateProgramID);
-    if (m_blurProgramID) glDeleteProgram(m_blurProgramID);
-    if (m_gridResetProgramID) glDeleteProgram(m_gridResetProgramID);
-    if (m_gridBuildProgramID) glDeleteProgram(m_gridBuildProgramID);
-
+    // Rilascia risorse (i ComputeProgram si distruggono da soli)
     glDeleteTextures(1, &m_textureIDIn);
     glDeleteTextures(1, &m_textureIDOut);
     glDeleteBuffers(2, m_particleBuffers);
     glDeleteBuffers(1, &m_gridHeadBuffer);
     glDeleteBuffers(1, &m_particleNextBuffer);
-    
-    glDeleteQueries(4, m_timeQueries);
+
+    glDeleteQueries(8, &m_timeQueries[0][0]);
 }
 
 void SimulationGPU::initialize()
@@ -166,9 +113,12 @@ void SimulationGPU::initialize()
     m_currentBuffer = 0;
 
     m_initialized = true;
-    
-    // Performance Queries
-    glGenQueries(4, m_timeQueries);
+
+    // Performance Queries (double buffered)
+    glGenQueries(8, &m_timeQueries[0][0]);
+    m_querySet = 0;
+    m_querySetValid[0] = false;
+    m_querySetValid[1] = false;
 }
 
 void SimulationGPU::setActiveParticleCount(int count)
@@ -236,64 +186,68 @@ void SimulationGPU::update(float dt, float mouseX, float mouseY, bool mousePress
     m_speedSampleTimer += dt;
     bool shouldSampleSpeed = (m_colorSource == 2 && m_speedSampleTimer >= m_speedSampleInterval);
 
+    // Set di query su cui scrivere (qw) e da leggere (qr, frame precedente)
+    const int qw = m_querySet;
+    const int qr = 1 - m_querySet;
+
     // 0. Start Timer
-    glQueryCounter(m_timeQueries[0], GL_TIMESTAMP);
+    glQueryCounter(m_timeQueries[qw][0], GL_TIMESTAMP);
 
     // --- PASS 0: Grid Reset & Build (needed for Boids or Collisions) ---
     if (m_boidsEnabled || m_collisionsEnabled) {
         rebuildGridIfNeeded();
-        // ... (Calls Grid Shaders)
-        glUseProgram(m_gridResetProgramID);
+
+        m_gridResetProgram.use();
         int numCells = m_gridWidth * m_gridHeight;
-        glUniform1i(glGetUniformLocation(m_gridResetProgramID, "uNumCells"), numCells);
+        m_gridResetProgram.set1i("uNumCells", numCells);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_gridHeadBuffer);
         glDispatchCompute((numCells + 255) / 256, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-        glUseProgram(m_gridBuildProgramID);
-        glUniform1i(glGetUniformLocation(m_gridBuildProgramID, "uParticleCount"), activeCount);
-        glUniform1f(glGetUniformLocation(m_gridBuildProgramID, "uCellSize"), m_cellSize);
-        glUniform1i(glGetUniformLocation(m_gridBuildProgramID, "uGridWidth"), m_gridWidth);
-        glUniform1i(glGetUniformLocation(m_gridBuildProgramID, "uGridHeight"), m_gridHeight);
-        
+        m_gridBuildProgram.use();
+        m_gridBuildProgram.set1i("uParticleCount", activeCount);
+        m_gridBuildProgram.set1f("uCellSize", m_cellSize);
+        m_gridBuildProgram.set1i("uGridWidth", m_gridWidth);
+        m_gridBuildProgram.set1i("uGridHeight", m_gridHeight);
+
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_particleBuffers[m_currentBuffer]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_gridHeadBuffer);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_particleNextBuffer);
-        
+
         glDispatchCompute((activeCount + 255) / 256, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     }
     
     // 1. Grid Done
-    glQueryCounter(m_timeQueries[1], GL_TIMESTAMP);
+    glQueryCounter(m_timeQueries[qw][1], GL_TIMESTAMP);
 
     // --- PASS 1: Particle Update & Deposit ---
     {
-       glUseProgram(m_updateProgramID);
-       
-       // ... Uniforms and Bindings ...
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uDt"), dt);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uParticleCount"), activeCount);
-       glUniform2f(glGetUniformLocation(m_updateProgramID, "uSimSize"), (float)m_width, (float)m_height);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uBoundaryMode"), m_boundaryMode);
-       
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uPhysarumEnabled"), m_physarumEnabled ? 1 : 0);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uPhysarumIntensity"), m_physarumIntensity);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uSensorDistance"), m_sensorDistance);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uSensorAngle"), m_sensorAngle);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uTurnAngle"), m_turnAngle);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uSpeed"), m_speed);
-        glUniform1f(glGetUniformLocation(m_updateProgramID, "uSpeedMin"), m_speedMin);
-        glUniform1f(glGetUniformLocation(m_updateProgramID, "uSpeedMax"), m_speedMax);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uInertia"), m_inertia);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uRestitution"), m_restitution);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uRandomWeight"), m_randomWeight);
-       
+       m_updateProgram.use();
+
+       m_updateProgram.set1f("uDt", dt);
+       m_updateProgram.set1ui("uFrame", m_frameCount++);
+       m_updateProgram.set1i("uParticleCount", activeCount);
+       m_updateProgram.set2f("uSimSize", (float)m_width, (float)m_height);
+       m_updateProgram.set1i("uBoundaryMode", m_boundaryMode);
+
+       m_updateProgram.set1i("uPhysarumEnabled", m_physarumEnabled ? 1 : 0);
+       m_updateProgram.set1f("uPhysarumIntensity", m_physarumIntensity);
+       m_updateProgram.set1f("uSensorDistance", m_sensorDistance);
+       m_updateProgram.set1f("uSensorAngle", m_sensorAngle);
+       m_updateProgram.set1f("uTurnAngle", m_turnAngle);
+       m_updateProgram.set1f("uSpeed", m_speed);
+       m_updateProgram.set1f("uSpeedMin", m_speedMin);
+       m_updateProgram.set1f("uSpeedMax", m_speedMax);
+       m_updateProgram.set1f("uInertia", m_inertia);
+       m_updateProgram.set1f("uRestitution", m_restitution);
+       m_updateProgram.set1f("uRandomWeight", m_randomWeight);
+
        // Colors
-       glUniform3fv(glGetUniformLocation(m_updateProgramID, "uColor1"), 1, m_color1);
-       glUniform3fv(glGetUniformLocation(m_updateProgramID, "uColor2"), 1, m_color2);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uColorOffset"), m_colorOffset);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uColorSource"), m_colorSource == 0 ? 0 : 1);
+       m_updateProgram.set3fv("uColor1", m_color1);
+       m_updateProgram.set3fv("uColor2", m_color2);
+       m_updateProgram.set1f("uColorOffset", m_colorOffset);
+       m_updateProgram.set1i("uColorSource", m_colorSource == 0 ? 0 : 1);
 
        float effectiveMin = m_colorSpeedMin;
        float effectiveMax = m_colorSpeedMax;
@@ -304,35 +258,35 @@ void SimulationGPU::update(float dt, float mouseX, float mouseY, bool mousePress
        if (effectiveMax <= effectiveMin) {
            effectiveMax = effectiveMin + 1.0f;
        }
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uColorSpeedMin"), effectiveMin);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uColorSpeedMax"), effectiveMax);
+       m_updateProgram.set1f("uColorSpeedMin", effectiveMin);
+       m_updateProgram.set1f("uColorSpeedMax", effectiveMax);
 
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uCollisionsEnabled"), m_collisionsEnabled ? 1 : 0);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uCollisionRadius"), m_collisionRadius);
+       m_updateProgram.set1i("uCollisionsEnabled", m_collisionsEnabled ? 1 : 0);
+       m_updateProgram.set1f("uCollisionRadius", m_collisionRadius);
 
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uBoidsEnabled"), m_boidsEnabled ? 1 : 0);
+       m_updateProgram.set1i("uBoidsEnabled", m_boidsEnabled ? 1 : 0);
        if (m_boidsEnabled || m_collisionsEnabled) {
-           glUniform1f(glGetUniformLocation(m_updateProgramID, "uAlignmentWeight"), m_alignmentWeight);
-           glUniform1f(glGetUniformLocation(m_updateProgramID, "uSeparationWeight"), m_separationWeight);
-           glUniform1f(glGetUniformLocation(m_updateProgramID, "uCohesionWeight"), m_cohesionWeight);
-           glUniform1f(glGetUniformLocation(m_updateProgramID, "uBoidsRadius"), m_boidsRadius);
-           glUniform1f(glGetUniformLocation(m_updateProgramID, "uCellSize"), m_cellSize);
-           glUniform1i(glGetUniformLocation(m_updateProgramID, "uGridWidth"), m_gridWidth);
-           glUniform1i(glGetUniformLocation(m_updateProgramID, "uGridHeight"), m_gridHeight);
-           
+           m_updateProgram.set1f("uAlignmentWeight", m_alignmentWeight);
+           m_updateProgram.set1f("uSeparationWeight", m_separationWeight);
+           m_updateProgram.set1f("uCohesionWeight", m_cohesionWeight);
+           m_updateProgram.set1f("uBoidsRadius", m_boidsRadius);
+           m_updateProgram.set1f("uCellSize", m_cellSize);
+           m_updateProgram.set1i("uGridWidth", m_gridWidth);
+           m_updateProgram.set1i("uGridHeight", m_gridHeight);
+
            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, m_gridHeadBuffer);
            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, m_particleNextBuffer);
        }
 
-       glUniform2f(glGetUniformLocation(m_updateProgramID, "uMousePos"), mouseX, mouseY);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uMousePressed"), mousePressed ? 1 : 0);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uMouseMode"), mouseMode);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uMouseFalloff"), m_mouseFalloff);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uMouseStrength"), m_mouseStrength);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uMouseGaussianSigma"), m_mouseGaussianSigma);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uMouseOscFreq"), m_mouseOscFreq);
-       glUniform1i(glGetUniformLocation(m_updateProgramID, "uMouseRingOverlay"), m_mouseRingOverlay ? 1 : 0);
-       glUniform1f(glGetUniformLocation(m_updateProgramID, "uMouseRingRadius"), m_mouseRingRadius);
+       m_updateProgram.set2f("uMousePos", mouseX, mouseY);
+       m_updateProgram.set1i("uMousePressed", mousePressed ? 1 : 0);
+       m_updateProgram.set1i("uMouseMode", mouseMode);
+       m_updateProgram.set1i("uMouseFalloff", m_mouseFalloff);
+       m_updateProgram.set1f("uMouseStrength", m_mouseStrength);
+       m_updateProgram.set1f("uMouseGaussianSigma", m_mouseGaussianSigma);
+       m_updateProgram.set1f("uMouseOscFreq", m_mouseOscFreq);
+       m_updateProgram.set1i("uMouseRingOverlay", m_mouseRingOverlay ? 1 : 0);
+       m_updateProgram.set1f("uMouseRingRadius", m_mouseRingRadius);
 
        int nextBuffer = 1 - m_currentBuffer;
        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, m_particleBuffers[m_currentBuffer]);
@@ -375,18 +329,18 @@ void SimulationGPU::update(float dt, float mouseX, float mouseY, bool mousePress
     }
     
     // 2. Update Done
-    glQueryCounter(m_timeQueries[2], GL_TIMESTAMP);
+    glQueryCounter(m_timeQueries[qw][2], GL_TIMESTAMP);
 
     // --- PASS 2: Blur ---
     {
-       glUseProgram(m_blurProgramID);
+       m_blurProgram.use();
 
-       glUniform2i(glGetUniformLocation(m_blurProgramID, "uImageSize"), m_width, m_height);
-       glUniform1f(glGetUniformLocation(m_blurProgramID, "uFade"), m_trailFade);
-       glUniform1f(glGetUniformLocation(m_blurProgramID, "uToneExposure"), m_toneExposure);
-       glUniform1f(glGetUniformLocation(m_blurProgramID, "uAutoDimThreshold"), m_autoDimThreshold);
-       glUniform1f(glGetUniformLocation(m_blurProgramID, "uAutoDimStrength"), m_autoDimStrength);
-       glUniform1f(glGetUniformLocation(m_blurProgramID, "uAutoDimGlobal"), m_autoDimGlobal);
+       m_blurProgram.set2i("uImageSize", m_width, m_height);
+       m_blurProgram.set1f("uFade", m_trailFade);
+       m_blurProgram.set1f("uToneExposure", m_toneExposure);
+       m_blurProgram.set1f("uAutoDimThreshold", m_autoDimThreshold);
+       m_blurProgram.set1f("uAutoDimStrength", m_autoDimStrength);
+       m_blurProgram.set1f("uAutoDimGlobal", m_autoDimGlobal);
 
        GLint glFormat = GL_RGBA8;
        if (m_textureFormat == TextureFormat::R8) glFormat = GL_R8;
@@ -405,94 +359,28 @@ void SimulationGPU::update(float dt, float mouseX, float mouseY, bool mousePress
     }
     
     // 3. Blur Done
-    glQueryCounter(m_timeQueries[3], GL_TIMESTAMP);
-    
-    printPerformanceStats();
+    glQueryCounter(m_timeQueries[qw][3], GL_TIMESTAMP);
+
+    // Leggi i tempi del frame precedente e ruota i set
+    if (m_querySetValid[qr]) {
+        printPerformanceStats(qr);
+    }
+    m_querySetValid[qw] = true;
+    m_querySet = qr;
 }
 
 // --------------------------------------------------
 void SimulationGPU::createComputeShaders()
 {
-    std::string defines = "";
+    std::string defines = "#define FORMAT_RGBA8";
     if (m_textureFormat == TextureFormat::R8) defines = "#define FORMAT_R8";
     else if (m_textureFormat == TextureFormat::RG8) defines = "#define FORMAT_RG8";
-    else defines = "#define FORMAT_RGBA8";
 
-    // update.comp
-    {
-        std::string compSource = readFile("shaders/update.comp");
-        GLuint compShader = compileShader(compSource, GL_COMPUTE_SHADER, defines);
-
-        m_updateProgramID = glCreateProgram();
-        glAttachShader(m_updateProgramID, compShader);
-        glLinkProgram(m_updateProgramID);
-
-        GLint success;
-        glGetProgramiv(m_updateProgramID, GL_LINK_STATUS, &success);
-        if (!success) {
-            char infoLog[512];
-            glGetProgramInfoLog(m_updateProgramID, 512, nullptr, infoLog);
-            throw std::runtime_error("Update shader link error:\n" + std::string(infoLog));
-        }
-        glDeleteShader(compShader);
-    }
-
-    // blur.comp
-    {
-        std::string compSource = readFile("shaders/blur.comp");
-        GLuint compShader = compileShader(compSource, GL_COMPUTE_SHADER, defines);
-
-        m_blurProgramID = glCreateProgram();
-        glAttachShader(m_blurProgramID, compShader);
-        glLinkProgram(m_blurProgramID);
-
-        GLint success;
-        glGetProgramiv(m_blurProgramID, GL_LINK_STATUS, &success);
-        if (!success) {
-            char infoLog[512];
-            glGetProgramInfoLog(m_blurProgramID, 512, nullptr, infoLog);
-            throw std::runtime_error("Blur shader link error:\n" + std::string(infoLog));
-        }
-        glDeleteShader(compShader);
-    }
-
-    // grid_reset.comp
-    {
-        std::string compSource = readFile("shaders/grid_reset.comp");
-        GLuint compShader = compileShader(compSource, GL_COMPUTE_SHADER);
-
-        m_gridResetProgramID = glCreateProgram();
-        glAttachShader(m_gridResetProgramID, compShader);
-        glLinkProgram(m_gridResetProgramID);
-
-        GLint success;
-        glGetProgramiv(m_gridResetProgramID, GL_LINK_STATUS, &success);
-        if (!success) {
-            char infoLog[512];
-            glGetProgramInfoLog(m_gridResetProgramID, 512, nullptr, infoLog);
-            throw std::runtime_error("Grid Reset shader link error:\n" + std::string(infoLog));
-        }
-        glDeleteShader(compShader);
-    }
-
-    // grid_build.comp
-    {
-        std::string compSource = readFile("shaders/grid_build.comp");
-        GLuint compShader = compileShader(compSource, GL_COMPUTE_SHADER);
-
-        m_gridBuildProgramID = glCreateProgram();
-        glAttachShader(m_gridBuildProgramID, compShader);
-        glLinkProgram(m_gridBuildProgramID);
-
-        GLint success;
-        glGetProgramiv(m_gridBuildProgramID, GL_LINK_STATUS, &success);
-        if (!success) {
-            char infoLog[512];
-            glGetProgramInfoLog(m_gridBuildProgramID, 512, nullptr, infoLog);
-            throw std::runtime_error("Grid Build shader link error:\n" + std::string(infoLog));
-        }
-        glDeleteShader(compShader);
-    }
+    // load() distrugge l'eventuale program precedente: ricaricare è sicuro
+    m_updateProgram.load("shaders/update.comp", defines);
+    m_blurProgram.load("shaders/blur.comp", defines);
+    m_gridResetProgram.load("shaders/grid_reset.comp");
+    m_gridBuildProgram.load("shaders/grid_build.comp");
 }
 
 void SimulationGPU::createTextures()
@@ -603,26 +491,28 @@ void SimulationGPU::rebuildGridIfNeeded()
     createGridBuffers();
 }
 
-void SimulationGPU::printPerformanceStats()
+void SimulationGPU::printPerformanceStats(int setIndex)
 {
     GLint available = 0;
-    // Check if Last query is available
-    glGetQueryObjectiv(m_timeQueries[3], GL_QUERY_RESULT_AVAILABLE, &available);
+    // Se la GPU non ha ancora finito il frame precedente, salta il campione
+    // (il set verrà comunque riscritto al prossimo frame)
+    glGetQueryObjectiv(m_timeQueries[setIndex][3], GL_QUERY_RESULT_AVAILABLE, &available);
     if (!available) return;
 
     GLuint64 times[4];
-    glGetQueryObjectui64v(m_timeQueries[0], GL_QUERY_RESULT, &times[0]);
-    glGetQueryObjectui64v(m_timeQueries[1], GL_QUERY_RESULT, &times[1]);
-    glGetQueryObjectui64v(m_timeQueries[2], GL_QUERY_RESULT, &times[2]);
-    glGetQueryObjectui64v(m_timeQueries[3], GL_QUERY_RESULT, &times[3]);
-    
+    glGetQueryObjectui64v(m_timeQueries[setIndex][0], GL_QUERY_RESULT, &times[0]);
+    glGetQueryObjectui64v(m_timeQueries[setIndex][1], GL_QUERY_RESULT, &times[1]);
+    glGetQueryObjectui64v(m_timeQueries[setIndex][2], GL_QUERY_RESULT, &times[2]);
+    glGetQueryObjectui64v(m_timeQueries[setIndex][3], GL_QUERY_RESULT, &times[3]);
+
     double gridMs = (times[1] - times[0]) / 1000000.0;
     double updateMs = (times[2] - times[1]) / 1000000.0;
     double blurMs = (times[3] - times[2]) / 1000000.0;
-    
+
     static int logCounter = 0;
     if (logCounter++ % 60 == 0) {
-         std::cout << "[GPU] Grid: " << gridMs << "ms | Update: " << updateMs 
+         std::cout << "[GPU] Particles: " << m_activeParticles
+                   << " | Grid: " << gridMs << "ms | Update: " << updateMs
                    << "ms | Blur: " << blurMs << "ms" << std::endl;
     }
 }
@@ -647,10 +537,8 @@ void SimulationGPU::resize(int width, int height, TextureFormat format)
     if (m_particleNextBuffer) { glDeleteBuffers(1, &m_particleNextBuffer); m_particleNextBuffer = 0; }
     createGridBuffers();
 
-    // Recompile Shaders (Defines changed)
-    if (m_updateProgramID) glDeleteProgram(m_updateProgramID);
-    if (m_blurProgramID) glDeleteProgram(m_blurProgramID);
-    // grid shaders don't change
+    // Recompile Shaders (Defines changed) — load() rimpiazza i vecchi program
+    // (prima qui i program della griglia venivano ricreati senza liberare i vecchi: leak)
     createComputeShaders();
 
     // Re-distribute particles to new bounds

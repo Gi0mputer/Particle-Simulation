@@ -75,6 +75,16 @@ namespace Utils
         double frameTime = currentTime - m_lastFrameTime;
         m_lastFrameTime = currentTime;
         m_accumulator += frameTime;
+
+        // Cap anti "spiral of death": se la simulazione non regge il passo,
+        // gli step arretrati allungherebbero il frame successivo, accumulando
+        // ancora più ritardo (freeze progressivo). Oltre il cap si scarta il
+        // tempo in eccesso: la simulazione rallenta invece di bloccarsi.
+        const double maxBacklog = 5.0 * m_fixedDt;
+        if (m_accumulator > maxBacklog)
+        {
+            m_accumulator = maxBacklog;
+        }
     }
 
     // Restituisce true se c'è ancora uno step da fare
